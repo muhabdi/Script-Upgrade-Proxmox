@@ -1,0 +1,3 @@
+# Skrip dijalankan di Proxmox (Linux): selalu LF walau di-checkout di Windows.
+*.sh text eol=lf
+*.md text eol=lf
