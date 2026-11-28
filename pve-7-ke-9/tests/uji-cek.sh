@@ -20,7 +20,7 @@ dpkg-query() { local p="${!#}"; [ -n "${PKG[$p]:-}" ] && printf 'ii  %s\n' "${PK
 dpkg() {
   case "$1" in
     --print-architecture) echo amd64 ;;
-    --audit) : ;;
+    --audit) printf '%s' "${STUB_AUDIT:-}" ;;
     --compare-versions)
       local a="$2" op="$3" b="$4" lo
       lo=$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n 1)
@@ -63,6 +63,7 @@ scenario() { # $1 nama
   local d="$ROOT/$1"
   mkdir -p "$d/etc/apt/sources.list.d" "$d/work"
   APT_ETC="$d/etc/apt"; STUB_UPDATE="$d/update.log"; STUB_SIM="$d/sim.txt"; OUT="$d/out.txt"
+  PROC_STAT="$d/stat"; echo 'btime 1000' >"$PROC_STAT"; STUB_AUDIT=""
   : >"$STUB_UPDATE"; : >"$STUB_SIM"
   BLOCKS=(); WARNS=(); NODE_VERS=(); STUB_QM=(); STUB_NODES='[{"node":"pve1","status":"online"}]'; STUB_UPDATE_RC=0; STUB_CHK_FAIL=0
   declare -gA CAND=() NODEVER=()
@@ -221,6 +222,41 @@ check "S13: ditolak setelah pemasangan gagal" 'sudah dimulai lalu gagal: repo la
 echo 'LAST_STAGE=ke-pve8' >"$ROOT/S13/work/state"
 ( main --pulihkan-repo "$ROOT/S13/bk" --folder "$ROOT/S13/work" ) >"$OUT" 2>&1; echo "exit=$?" >>"$OUT"
 check "S13: ditolak bila rilis Debian sekarang berbeda (di sini os-release tidak ada)" 'Mengembalikan repo lama akan mencampur rilis Debian: ditolak'
+
+# S14: 8 -> 9 gagal lalu dibereskan manual -> pemeriksaan setelah pasang (hanya membaca), lalu minta reboot
+CUR=S14; scenario S14
+PKG=([pve-manager]=9.1.4 [proxmox-ve]=9.1.0)
+printf '%s\n' 'deb http://ftp.debian.org/debian trixie main contrib' >"$APT_ETC/sources.list"
+echo 'Hit:1 x' >"$STUB_UPDATE"
+mkdir -p "$ROOT/S14/bk"; echo 'net.ipv4.ip_forward=1' >"$ROOT/S14/bk/sysctl.conf"
+printf '%s\n' 'LAST_STAGE=GAGAL-ke-pve9' "LAST_BACKUP=$ROOT/S14/bk" >"$ROOT/S14/work/state"
+ask_yn_orig=$(declare -f ask_yn); ask_yn() { echo "$1" >>"$ROOT/S14/ditanya"; return 1; }
+run_cek
+check "S14: dikenali sudah dibereskan" "Tahap 'ke-pve9' yang sempat gagal sudah dibereskan"
+check "S14: pemeriksaan setelah pemasangan dijalankan, sysctl.conf diingatkan" 'PERHATIAN.*sysctl.conf lama belum dipindah'
+check "S14: lalu diminta reboot" "Tahap berikutnya: Reboot dulu: tahap 'dipulihkan-ke-pve9' sudah terpasang"
+if [ ! -e "$ROOT/S14/ditanya" ]; then PASS=$((PASS + 1)); echo "ok   S14: mode cek tidak menawarkan perubahan apa pun"; else FAIL=$((FAIL + 1)); echo "GAGAL S14: ada pertanyaan di mode cek"; cat "$ROOT/S14/ditanya"; fi
+eval "$ask_yn_orig"
+
+# S15: 7 -> 8 terputus di tengah (repo sudah bookworm, paket tertunda) -> BLOKIR, tanpa saran kembali ke repo lama
+CUR=S15; scenario S15
+PKG=([pve-manager]=7.4-20 [proxmox-ve]=7.4-1)
+printf '%s\n' 'deb http://ftp.debian.org/debian bookworm main contrib' 'deb http://download.proxmox.com/debian/pve bookworm pve-no-subscription' >"$APT_ETC/sources.list"
+echo 'Hit:1 x' >"$STUB_UPDATE"; echo 'Inst libc6 [2.31-13+deb11u11] (2.36-9+deb12u9 Debian [amd64])' >"$STUB_SIM"
+echo 'LAST_STAGE=GAGAL-ke-pve8' >"$ROOT/S15/work/state"
+run_cek
+check "S15: BLOKIR gagal atau terputus" 'BLOKIR.*gagal atau terputus. JANGAN reboot dan JANGAN kembalikan repo lama'
+check_not "S15: tidak menyarankan kembali ke repo bullseye" 'Kembalikan ke bullseye'
+
+# S16: dpkg --audit hanya md5sums yang hilang (paket vendor) -> bukan BLOKIR
+CUR=S16; scenario S16
+PKG=([pve-manager]=7.4-20 [proxmox-ve]=7.4-1)
+printf '%s\n' 'deb http://ftp.debian.org/debian bullseye main contrib' 'deb http://download.proxmox.com/debian/pve bullseye pve-no-subscription' >"$APT_ETC/sources.list"
+echo 'Hit:1 x' >"$STUB_UPDATE"
+STUB_AUDIT=$'The following packages are missing the md5sums control file in their\ndatabase, they need to be reinstalled:\n vendor-agent         Vendor agent\n'
+run_cek
+check "S16: md5sums saja tidak memblokir" 'Database paket konsisten'
+check_not "S16: tanpa BLOKIR" '\[BLOKIR\]'
 
 printf '\n%d lulus, %d gagal\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || { echo "--- keluaran terakhir ($OUT) ---"; cat "$OUT"; }

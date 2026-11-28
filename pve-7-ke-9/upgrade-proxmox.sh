@@ -27,7 +27,7 @@ export LC_ALL=C
 # umask normal untuk apt/dpkg dan maintainer script (mereka tidak mengatur umask sendiri); backup memakai 077.
 umask 022
 
-VERSION=2026.11.26.1
+VERSION=2026.11.28.1
 MODE=cek
 REPO_OPT=auto
 ALLOW_RUNNING=0
@@ -36,6 +36,8 @@ APT_INTERACTIVE=0
 WORKDIR=/root/pve-upgrade
 RESTORE_FROM=""
 APT_ETC=/etc/apt
+PROC_STAT=/proc/stat
+SYS_NET=/sys/class/net
 STAMP="$(date +%Y%m%d-%H%M%S)"
 MARK="# [dinonaktifkan upgrade-proxmox $STAMP] "
 
@@ -134,31 +136,41 @@ session_kind() {
 
 newest_kernel() { ls /boot/vmlinuz-*-pve 2>/dev/null | sed 's#^/boot/vmlinuz-##' | sort -V | tail -n 1; }
 
-# Reboot tertunda: tahap sebelumnya selesai tetapi server belum reboot, atau ada kernel lebih baru dari yang jalan.
+# Reboot tertunda: tahap sebelumnya selesai tetapi server belum reboot, atau kernel lebih baru dipasang SETELAH
+# boot terakhir. Kernel lebih baru yang sudah ada sebelum boot terakhir tetapi tidak dipakai (GRUB_DEFAULT, pin,
+# kernel opt-in yang tidak dipakai) hanya PERHATIAN, supaya tidak meminta reboot terus-menerus.
 reboot_pending() {
-  local t btime newest
+  local t btime newest kt pk
+  btime=$(awk '/^btime/ { print $2 }' "$PROC_STAT" 2>/dev/null)
   t=$(state_get STAGE_DONE_TIME)
-  if [ "$(state_get REBOOT_NEEDED)" = 1 ] && [ -n "$t" ]; then
-    btime=$(awk '/^btime/ { print $2 }' /proc/stat)
-    if [ "$btime" -lt "$t" ]; then REBOOT_REASON="tahap '$(state_get LAST_STAGE)' sudah terpasang, server belum reboot"; return 0; fi
+  if [ "$(state_get REBOOT_NEEDED)" = 1 ] && [ -n "$t" ] && [ -n "$btime" ] && [ "$btime" -lt "$t" ]; then
+    REBOOT_REASON="tahap '$(state_get LAST_STAGE)' sudah terpasang, server belum reboot"; return 0
   fi
   newest=$(newest_kernel)
-  if [ -n "$newest" ] && [ "$newest" != "$(uname -r)" ]; then
-    if proxmox-boot-tool kernel list 2>/dev/null | grep -qi 'pinned kernel'; then
-      caution "Kernel yang jalan $(uname -r), terbaru terpasang $newest, tetapi ada kernel yang di-pin: pastikan ini disengaja"
-      return 1
-    fi
-    REBOOT_REASON="kernel terbaru $newest terpasang, yang jalan masih $(uname -r)"
-    return 0
+  [ -n "$newest" ] && [ "$newest" != "$(uname -r)" ] || return 1
+  # Keluaran ditampung dulu: "perintah | grep -q" dengan pipefail bisa salah karena SIGPIPE.
+  pk=$(proxmox-boot-tool kernel list 2>/dev/null)
+  if grep -qi 'pinned kernel' <<<"$pk"; then
+    caution "Kernel yang jalan $(uname -r), terbaru terpasang $newest, tetapi ada kernel yang di-pin: pastikan ini disengaja"
+    return 1
   fi
-  return 1
+  # ctime, bukan mtime: dpkg mempertahankan mtime dari paket, ctime berubah saat file dipasang.
+  kt=$(stat -c %Z "/boot/vmlinuz-$newest" 2>/dev/null)
+  if [ -n "$kt" ] && [ -n "$btime" ] && [ "$kt" -lt "$btime" ]; then
+    caution "Kernel terbaru $newest sudah terpasang sebelum boot terakhir, tetapi yang jalan $(uname -r). Bila disengaja (GRUB_DEFAULT, pin, atau kernel opt-in), abaikan; bila tidak, reboot dulu"
+    return 1
+  fi
+  REBOOT_REASON="kernel terbaru $newest terpasang, yang jalan masih $(uname -r)"
+  return 0
 }
 
 # ---------------------------------------------------------------------------------------------------------------
 # Repo APT: klasifikasi dan penulisan ulang (awk POSIX, aman untuk mawk di Debian)
 # ---------------------------------------------------------------------------------------------------------------
 # Kelas entri: debian | debian-backports | debian-lain (suite bukan rilis lama) | pve | ceph | proxmox-lain
-# (pbs, pmg, dll.) | ceph-com | lain (pihak ketiga). Debian dikenali dari host *.debian.org atau path /debian.
+# (pbs, pmg, dll.) | ceph-com | lain (pihak ketiga). Debian dikenali dari host *.debian.org, path /debian atau
+# /debian-security, mirror Hetzner (/debian/packages, /debian/security), atau proxy gaya apt-cacher-ng
+# (.../deb.debian.org/debian).
 AWK_LIB='
 function host_of(u,  h) { h = u; sub(/^[A-Za-z0-9+.-]+:\/\//, "", h); sub(/\/.*$/, "", h); sub(/^.*@/, "", h); sub(/:[0-9]+$/, "", h); return tolower(h) }
 function path_of(u,  p) { p = u; if (!sub(/^[A-Za-z0-9+.-]+:\/\/[^\/]*/, "", p)) return u; if (p == "") p = "/"; return p }
@@ -171,7 +183,7 @@ function classify(u, s, c,  h, p) {
     return "proxmox-lain"
   }
   if (h ~ /(^|\.)ceph\.com$/) return "ceph-com"
-  if ((h ~ /(^|\.)debian\.org$/ || p ~ /^\/debian(-security)?\/?$/) && deb_comps(c)) {
+  if ((h ~ /(^|\.)debian\.org$/ || p ~ /^\/debian(-security)?\/?$/ || p ~ /^\/debian\/(packages|security)\/?$/ || p ~ /\/(deb|ftp|security)\.debian\.org(\/debian(-security)?)?\/?$/) && deb_comps(c)) {
     if (s == OLD || s == (OLD "-updates") || s == (OLD "-security") || s == (OLD "-proposed-updates")) return "debian"
     if (s == (OLD "-backports") || s == (OLD "-backports-sloppy")) return "debian-backports"
     return "debian-lain"
@@ -344,8 +356,7 @@ set_signed_by() { local f; for f in "${WRITTEN_FILES[@]}"; do [ -f "$f" ] && sed
 restore_repos() { # $1 folder backup: kembalikan sources.list dan sources.list.d (paket tidak ikut kembali)
   local src="$1/apt" keep
   [ -d "$src" ] || { say "Tidak ada $src"; return 1; }
-  keep="$1/apt-sebelum-pulih-$(date +%H%M%S)"
-  mkdir -p "$keep" || return 1
+  keep=$(mktemp -d "$1/apt-sebelum-pulih-XXXXXX") || return 1
   if [ -e "$APT_ETC/sources.list" ]; then mv "$APT_ETC/sources.list" "$keep/" || return 1; fi
   if [ -e "$APT_ETC/sources.list.d" ]; then mv "$APT_ETC/sources.list.d" "$keep/" || return 1; fi
   if [ -e "$src/sources.list" ]; then cp -a "$src/sources.list" "$APT_ETC/sources.list" || return 1; fi
@@ -393,7 +404,9 @@ apt_update_new() { # $1 log
   apt_update "$1" && return 0
   local fb=/etc/apt/keyrings/proxmox-archive-keyring-trixie.gpg
   [ "${NEW_CODENAME:-}" = trixie ] && [ "$SIGNED_BY" != "$fb" ] || return 1
-  apt_errors "$1" | grep 'proxmox\.com' | grep -Eq 'NO_PUBKEY|GPG error|not signed' || return 1
+  local pe
+  pe=$(grep 'proxmox\.com' <<<"$(apt_errors "$1")")
+  grep -Eq 'NO_PUBKEY|GPG error|not signed' <<<"$pe" || return 1
   note "Kunci $SIGNED_BY ditolak apt; mencoba kunci resmi yang diunduh dan diverifikasi checksum..."
   fetch_key "$KEY_TRIXIE_URL" sha256 "$KEY_TRIXIE_SHA256" "$fb" || return 1
   SIGNED_BY="$fb"
@@ -412,6 +425,9 @@ apt_update() { # $1 log; 0 bila bersih
   [ "$APT_RC" -eq 0 ] && [ -z "$(apt_errors "$1")" ]
 }
 show_apt_errors() { apt_errors "$1" | head -n 20 | indent; }
+# Masalah nyata dari dpkg --audit. Paragraf "missing the md5sums control file" (umum pada paket .deb vendor) tidak
+# membuat paket setengah terpasang dan tidak diperbaiki dpkg --configure -a, jadi diabaikan.
+dpkg_audit_problems() { dpkg --audit 2>&1 | awk 'BEGIN { RS = "" } !/missing the md5sums control file/ { print; print "" }'; }
 
 simulate() { # $1 file hasil; mengisi SIM_INST SIM_REMV SIM_REMOVED
   apt-get -s -o Debug::NoLocking=1 dist-upgrade >"$1" 2>&1 || return 1
@@ -421,8 +437,9 @@ simulate() { # $1 file hasil; mengisi SIM_INST SIM_REMV SIM_REMOVED
 }
 critical_removed() {
   local crit p c
-  crit="proxmox-ve pve-manager pve-cluster qemu-server pve-container pve-firewall pve-ha-manager libpve-storage-perl corosync lvm2 zfsutils-linux openssh-server ifupdown2 grub-common"
+  crit="proxmox-ve pve-manager pve-cluster qemu-server pve-container pve-firewall pve-ha-manager libpve-storage-perl corosync lvm2 zfsutils-linux zfs-initramfs openssh-server ifupdown2 grub-common"
   [ "${CEPH_HC:-0}" = 1 ] && crit="$crit ceph-mon ceph-osd ceph-mgr ceph-common"
+  installed ifupdown2 || crit="$crit ifupdown"   # ifupdown lama yang sedang dipakai jaringan
   for p in $SIM_REMOVED; do for c in $crit; do [ "$p" = "$c" ] && printf '%s ' "$p"; done; done
 }
 
@@ -441,6 +458,9 @@ run_upgrade() {
   apt_run -y --download-only dist-upgrade || abort_restore "Unduhan paket gagal; belum ada paket yang diubah"
   ok "Semua paket sudah terunduh"
   title "Memasang paket: jangan tutup sesi ini (log lengkap: /var/log/apt/term.log)"
+  # Dicatat SEBELUM pemasangan: bila terputus (Ctrl+C, SIGKILL, listrik padam), skrip berikutnya tahu node ini
+  # setengah ter-upgrade dan menolak mengembalikan repo lama. finish_stage menimpanya bila berhasil.
+  state_set LAST_STAGE "GAGAL-$STAGE_ID"
   REPO_DIRTY=0
   APT_RUNNING=1
   apt_run -y dist-upgrade
@@ -463,6 +483,7 @@ upgrade_failed() {
 }
 
 abort_restore() {
+  trap '' INT TERM HUP   # Ctrl+C kedua tidak boleh memotong pemulihan
   say
   say "${R}Dibatalkan:${N} $1"
   if [ "$REPO_DIRTY" = 1 ]; then
@@ -497,14 +518,15 @@ on_signal() {
 # ---------------------------------------------------------------------------------------------------------------
 # Backup, snapshot, jaringan
 # ---------------------------------------------------------------------------------------------------------------
-nic_mac() { # MAC permanen (anggota bond memakai MAC bond, jadi permaddr didahulukan)
+nic_mac() { # MAC permanen: anggota bond memakai MAC bond, jadi MAC asli anggota bond didahulukan
   local m
-  m=$(ip -o link show dev "$1" 2>/dev/null | sed -n 's/.* permaddr \([0-9a-f:]*\).*/\1/p')
-  [ -n "$m" ] || m=$(cat "/sys/class/net/$1/address" 2>/dev/null)
+  m=$(cat "$SYS_NET/$1/bonding_slave/perm_hwaddr" 2>/dev/null)
+  [ -n "$m" ] || m=$(ip -o link show dev "$1" 2>/dev/null | sed -n 's/.* permaddr \([0-9a-f:]*\).*/\1/p')
+  [ -n "$m" ] || m=$(cat "$SYS_NET/$1/address" 2>/dev/null)
   printf '%s' "$m"
 }
-save_nics() { local d n; for d in /sys/class/net/*; do n=${d##*/}; [ -e "$d/device" ] && printf '%s %s\n' "$n" "$(nic_mac "$n")"; done >"$1"; }
-nic_by_mac() { local d n; for d in /sys/class/net/*; do n=${d##*/}; [ -e "$d/device" ] && [ "$(nic_mac "$n")" = "$1" ] && { printf '%s' "$n"; return; }; done; }
+save_nics() { local d n; for d in "$SYS_NET"/*; do n=${d##*/}; [ -e "$d/device" ] && printf '%s %s\n' "$n" "$(nic_mac "$n")"; done >"$1"; }
+nic_by_mac() { local d n; for d in "$SYS_NET"/*; do n=${d##*/}; [ -e "$d/device" ] && [ "$(nic_mac "$n")" = "$1" ] && { printf '%s' "$n"; return; }; done; }
 
 info_cmd() { printf '\n$ %s\n' "$*"; timeout 30 "$@" 2>&1; }
 
@@ -590,8 +612,11 @@ snapshot_root() { # $1=1: tawarkan snapshot LVM (tahap major)
 }
 
 maybe_noout() {
-  [ "${CEPH_HC:-0}" = 1 ] && ls /var/lib/ceph/osd/ 2>/dev/null | grep -q . || return 0
-  if timeout 30 ceph osd dump 2>/dev/null | grep -q '^flags.*noout'; then ok "Flag noout Ceph sudah aktif"; return 0; fi
+  local fl
+  [ "${CEPH_HC:-0}" = 1 ] && [ -n "$(ls -A /var/lib/ceph/osd/ 2>/dev/null)" ] || return 0
+  # Tanpa "| grep -q": dengan pipefail, grep yang berhenti lebih dulu membuat ceph kena SIGPIPE dan hasilnya salah.
+  fl=$(timeout 30 ceph osd dump 2>/dev/null | grep '^flags')
+  if [[ "$fl" == *noout* ]]; then ok "Flag noout Ceph sudah aktif"; return 0; fi
   if ask_yn "Node ini punya OSD Ceph. Set flag 'noout' agar Ceph tidak memindahkan data saat node reboot?"; then
     timeout 30 ceph osd set noout && NOOUT_THIS_RUN=1 && state_set NOOUT_SET 1 && ok "noout aktif. Hapus dengan 'ceph osd unset noout' setelah SEMUA node selesai."
   fi
@@ -614,7 +639,7 @@ check_network() {
           /etc/network/interfaces /etc/network/interfaces.d/* 2>/dev/null | sort -u)
   for n in $names; do
     case "$n" in lo | none | inet | inet6 | static | manual | dhcp | loopback | auto) continue ;; esac
-    [ -e "/sys/class/net/$n" ] && continue
+    [ -e "$SYS_NET/$n" ] && continue
     missing=1
     caution "Antarmuka '$n' ada di /etc/network/interfaces tetapi tidak ada di sistem (ganti nama di file itu lalu: ifreload -a)"
   done
@@ -646,7 +671,7 @@ check_basics() {
   ok "Node $NODE, Proxmox VE $PVE_VER, Debian $OS_CODENAME, kernel $(uname -r)"
   busy=$(pgrep -a -x 'apt|apt-get|dpkg|aptitude|unattended-upgr' 2>/dev/null)
   if [ -z "$busy" ]; then ok "Tidak ada proses apt/dpkg lain"; else block "Ada proses apt/dpkg yang sedang berjalan: $busy"; fi
-  aud=$(dpkg --audit 2>&1)
+  aud=$(dpkg_audit_problems)
   if [ -z "$aud" ]; then ok "Database paket konsisten (dpkg --audit)"; else block "Ada paket setengah terpasang: jalankan dpkg --configure -a && apt -f install"; printf '%s\n' "$aud" | head -n 10 | indent; fi
   HOLDS=$(apt-mark showhold 2>/dev/null | tr '\n' ' ')
   free_k=$(df -Pk / | awk 'NR == 2 { print $4 }')
@@ -671,7 +696,9 @@ check_repos() {
   PVE_COMPS=$(awk -F'\t' '$4 == "pve" { print $7 }' "$REPO_TABLE" | tr ' ' '\n' | sort -u | tr '\n' ' ')
   CEPH_REPO_REL=$(awk -F'\t' '$4 == "ceph" { p = $5; sub(/.*ceph-/, "", p); sub(/\/.*/, "", p); print p; exit }' "$REPO_TABLE")
   SUB_ACTIVE=0
-  pvesubscription get 2>/dev/null | grep -qiE '^status: *active' && SUB_ACTIVE=1
+  local sub
+  sub=$(pvesubscription get 2>/dev/null)
+  grep -qiE '^status: *active' <<<"$sub" && SUB_ACTIVE=1
   if [ "$REPO_OPT" != auto ]; then REPO_MODE="$REPO_OPT"
   elif [ "$SUB_ACTIVE" = 1 ] && ! { [[ " $PVE_COMPS " == *" pve-no-subscription "* ]] && [[ " $PVE_COMPS " != *" pve-enterprise "* ]]; }; then REPO_MODE=enterprise
   else REPO_MODE=no-subscription; fi
@@ -683,6 +710,8 @@ check_repos() {
 # Aturan repo yang bergantung tahap (dipanggil setelah tahap diketahui).
 repo_rules() {
   local bad
+  # Setelah pemasangan gagal/terputus, repo baru memang harus tetap dipakai (lihat BLOKIR tahap "rusak").
+  [ "$STAGE" = rusak ] && return 0
   # Semua tahap: repo Debian/Proxmox harus untuk rilis yang terpasang, supaya update biasa tidak diam-diam
   # menjadi upgrade rilis (mis. setelah sed bookworm->trixie manual, atau suite "stable").
   bad=$(awk -F'\t' '$4 == "debian-lain" || (($4 == "pve" || $4 == "ceph") && $6 != OLD)' OLD="$OS_CODENAME" "$REPO_TABLE")
@@ -695,9 +724,10 @@ repo_rules() {
     if [ -n "$bad" ]; then
       block "Repo berikut harus dinonaktifkan dulu (pihak ketiga, backports, PBS/PMG, ceph.com, atau rilis lain). Beri tanda # di depan barisnya atau ubah nama filenya jadi .disabled, upgrade/ganti setelah node ini selesai:"
       printf '%s\n' "$bad" | awk -F'\t' '{ print $4 ": " $5 " " $6 " " $7 "  (" $1 ":" $2 ")" }' | indent
+      note "Bila salah satunya sebenarnya mirror Debian dengan path tidak baku, ganti ke http://deb.debian.org/debian (security: http://security.debian.org/debian-security) lalu cek lagi"
     fi
     [[ " $PVE_COMPS " == *" pvetest "* ]] && block "Repo pvetest aktif: nonaktifkan dulu"
-    awk -F'\t' '$4 == "debian"' "$REPO_TABLE" | grep -q . || block "Tidak ada repo Debian $OS_CODENAME yang dikenali"
+    [ -n "$(awk -F'\t' '$4 == "debian"' "$REPO_TABLE")" ] || block "Tidak ada repo Debian $OS_CODENAME yang dikenali"
     bad=$(awk -F'\t' '$3 == "sources" { k[$1] = k[$1] " " $4 } END { for (f in k) if (k[f] ~ /debian/ && k[f] ~ /(pve|ceph)/) print f }' "$REPO_TABLE")
     [ -n "$bad" ] && block "File .sources mencampur repo Debian dan Proxmox, pisahkan dulu: $bad"
   else
@@ -709,11 +739,15 @@ repo_rules() {
 check_apt() {
   title "Indeks paket (apt update: hanya menyegarkan daftar paket)"
   APT_OK=0; APT_ERR_ENT=0; APT_ERR_BULLSEYE=0
-  local log="$TMPD/apt-update.log" other
+  local log="$TMPD/apt-update.log" other errs
   if apt_update "$log"; then APT_OK=1; ok "apt update bersih"; return; fi
-  apt_errors "$log" | grep -q 'enterprise\.proxmox\.com' && APT_ERR_ENT=1
-  apt_errors "$log" | grep -Eq 'debian\.org.*bullseye.*(404|Not Found|does not have a Release file)' && APT_ERR_BULLSEYE=1
-  other=$(apt_errors "$log" | grep -v 'enterprise\.proxmox\.com' | grep -Ev 'debian\.org.*bullseye' | grep -v 'Some index files failed to download')
+  errs=$(apt_errors "$log")
+  grep -q 'enterprise\.proxmox\.com' <<<"$errs" && APT_ERR_ENT=1
+  # "404  Not Found", bukan sekadar "404": ID kunci bullseye 0E98404D386FA1D9 di baris NO_PUBKEY juga berisi 404.
+  grep -Eq 'debian\.org.*bullseye.*(404 +Not Found|does not have a Release file)' <<<"$errs" && APT_ERR_BULLSEYE=1
+  other=$(grep -v 'enterprise\.proxmox\.com' <<<"$errs" | grep -v 'Some index files failed to download')
+  # Mirror memang sudah mengarsipkan bullseye: semua baris error bullseye dari mirror itu bagian dari masalah yang sama.
+  [ "$APT_ERR_BULLSEYE" = 1 ] && other=$(grep -Ev 'debian\.org.*bullseye' <<<"$other")
   show_apt_errors "$log"
   if [ "$APT_ERR_ENT" = 1 ]; then
     if [ "$SUB_ACTIVE" = 1 ]; then block "Repo enterprise ditolak padahal langganan aktif: jalankan pvesubscription update --force lalu cek lagi"
@@ -734,14 +768,23 @@ decide_stage() {
   STAGE=""; TARGET=""; REBOOT_REASON=""
   local last
   last=$(state_get LAST_STAGE)
-  # Pemasangan paket sebelumnya gagal: jangan lanjut tahap apa pun sampai dibereskan manual dengan repo yang sekarang.
+  # Pemasangan paket sebelumnya gagal atau terputus: jangan lanjut tahap apa pun sampai dibereskan manual dengan
+  # repo yang sekarang.
   if [[ "$last" == GAGAL-* ]]; then
-    if [ -z "$(dpkg --audit 2>&1)" ] && [ "$APT_OK" = 1 ] && simulate "$TMPD/pending.txt" && [ "$SIM_INST" -eq 0 ]; then
+    if [ -z "$(dpkg_audit_problems)" ] && [ "$APT_OK" = 1 ] && simulate "$TMPD/pending.txt" && [ "$SIM_INST" -eq 0 ]; then
       state_set LAST_STAGE "dipulihkan-${last#GAGAL-}"
       ok "Tahap '${last#GAGAL-}' yang sempat gagal sudah dibereskan (dpkg --audit bersih, tidak ada paket tertunda)"
+      # Pemeriksaan setelah pemasangan terlewat karena tahap itu tidak selesai normal: jalankan sekarang (hanya
+      # membaca, tanpa menawarkan perubahan). Upgrade major lalu minta reboot seperti tahap yang selesai normal.
+      BK=$(state_get LAST_BACKUP)
+      case "${last#GAGAL-}" in
+        ke-pve*) TARGET=${last#GAGAL-ke-pve}; POST_READONLY=1 post_checks major
+                 state_set STAGE_DONE_TIME "$(date +%s)"; state_set REBOOT_NEEDED 1; TARGET="" ;;
+        *) POST_READONLY=1 post_checks minor ;;
+      esac
     else
       STAGE=rusak
-      block "Pemasangan paket tahap '${last#GAGAL-}' sebelumnya gagal. JANGAN reboot dan JANGAN kembalikan repo lama. Bereskan dengan repo yang sekarang: dpkg --configure -a && apt -f install && apt dist-upgrade, sampai dpkg --audit kosong, lalu --cek lagi."
+      block "Pemasangan paket tahap '${last#GAGAL-}' sebelumnya gagal atau terputus. JANGAN reboot dan JANGAN kembalikan repo lama. Bereskan dengan repo yang sekarang: dpkg --configure -a && apt -f install && apt dist-upgrade, sampai dpkg --audit kosong, lalu --cek lagi."
     fi
   fi
   if [ -n "$STAGE" ]; then :
@@ -769,11 +812,17 @@ decide_stage() {
 }
 
 stage_rules() {
-  local minv nv n v mj lim
+  local minv nv n v mj lim mp fk mods devs d
   if [ "$STAGE" = major ]; then lim=5; else lim=2; fi
   if [ "$ROOT_FREE_GB" -lt "$lim" ]; then block "Ruang kosong / hanya ${ROOT_FREE_GB} GB (butuh >= $lim GB)"
   elif [ "$STAGE" = major ] && [ "$ROOT_FREE_GB" -lt 10 ]; then caution "Ruang kosong / ${ROOT_FREE_GB} GB (wiki menyarankan > 10 GB)"
   else ok "Ruang kosong / ${ROOT_FREE_GB} GB"; fi
+  # /var (unduhan paket) dan /usr (isi paket) yang terpisah dari / ikut diperiksa.
+  for mp in /var /usr; do
+    mountpoint -q "$mp" 2>/dev/null || continue
+    fk=$(df -Pk "$mp" | awk 'NR == 2 { print $4 }')
+    if [ "${fk:-0}" -lt 2097152 ]; then issue "Ruang kosong $mp (partisi terpisah) hanya $(( ${fk:-0} / 1024 )) MiB: butuh >= 2 GB"; fi
+  done
   if [ -n "${HOLDS// /}" ]; then
     if [ "$STAGE" = major ]; then block "Paket ditahan (apt-mark showhold): $HOLDS. Lepas dulu: apt-mark unhold <paket>"; else caution "Paket ditahan: $HOLDS"; fi
   fi
@@ -792,7 +841,16 @@ stage_rules() {
   installed proxmox-ve || block "Paket meta proxmox-ve tidak terpasang: pasang dulu (apt install proxmox-ve)"
   installed linux-image-amd64 && block "Kernel Debian linux-image-amd64 terpasang; wiki: apt remove linux-image-amd64 sebelum upgrade"
   installed proxmox-backup-server && block "Proxmox Backup Server terpasang di node ini: ikuti juga panduan upgrade PBS, skrip ini tidak menanganinya"
-  lsmod 2>/dev/null | grep -q '^nvidia' && caution "Driver NVIDIA aktif: untuk vGPU pastikan versi GRID memenuhi syarat wiki sebelum upgrade"
+  # Keluaran perintah ditampung dulu: "perintah | grep -q" dengan pipefail bisa salah karena SIGPIPE.
+  mods=$(lsmod 2>/dev/null)
+  grep -q '^nvidia' <<<"$mods" && caution "Driver NVIDIA aktif: untuk vGPU pastikan versi GRID memenuhi syarat wiki sebelum upgrade"
+  # Boot BIOS lewat grub-pc: disk tujuan grub-install harus masih ada. Bila tidak, postinst grub-pc gagal di tengah
+  # upgrade (mode tanpa pertanyaan) atau GRUB lama tertinggal di disk mirror.
+  if [ ! -d /sys/firmware/efi ] && [ ! -s /etc/kernel/proxmox-boot-uuids ] && installed grub-pc; then
+    devs=$(debconf-show grub-pc 2>/dev/null | awk -F': ' '/grub-pc\/install_devices:/ { print $2 }' | tr ',' ' ')
+    if [ -z "${devs// /}" ]; then block "grub-pc belum tahu disk tempat GRUB dipasang (debconf grub-pc/install_devices kosong): jalankan dpkg-reconfigure grub-pc dan pilih disk boot"
+    else for d in $devs; do [ -e "$d" ] || block "Disk GRUB $d (debconf grub-pc/install_devices) tidak ada lagi: jalankan dpkg-reconfigure grub-pc dan pilih disk boot yang benar"; done; fi
+  fi
   if [ "$TARGET" = 9 ] && [ -f /etc/sysctl.conf ] && grep -Eq '^[[:space:]]*[^#;[:space:]]' /etc/sysctl.conf; then
     caution "/etc/sysctl.conf berisi pengaturan aktif; Debian 13 tidak membacanya lagi. Setelah upgrade skrip menawarkan memindahkannya ke /etc/sysctl.d/"
   fi
@@ -811,8 +869,9 @@ check_cluster() {
   CLUSTER=0
   if [ ! -f /etc/pve/corosync.conf ]; then ok "Node tunggal (bukan cluster)"; return; fi
   CLUSTER=1
-  if timeout 20 pvecm status 2>/dev/null | grep -Eq '^Quorate:[[:space:]]+Yes'; then ok "Cluster quorate"; else block "Cluster tidak quorate (pvecm status): perbaiki dulu"; fi
-  local nodes n st v ha
+  local nodes n st v ha q
+  q=$(timeout 20 pvecm status 2>/dev/null)
+  if grep -Eq '^Quorate:[[:space:]]+Yes' <<<"$q"; then ok "Cluster quorate"; else block "Cluster tidak quorate (pvecm status): perbaiki dulu"; fi
   nodes=$(timeout 20 pvesh get /nodes --output-format json 2>/dev/null </dev/null | perl -MJSON::PP -e 'my $d = eval { decode_json(join("", <STDIN>)) } || []; printf "%s %s\n", $_->{node}, ($_->{status} // "unknown") for @$d')
   [ -n "$nodes" ] || { issue "Daftar node cluster tidak terbaca (pvesh get /nodes): versi node lain tidak bisa dipastikan"; return; }
   while read -r n st; do
@@ -940,7 +999,7 @@ check_boot() {
   if [ -s /etc/kernel/proxmox-boot-uuids ]; then
     st=$(proxmox-boot-tool status 2>&1)
     printf '%s\n' "$st" | indent
-    if [ -n "$nk" ] && ! printf '%s' "$st" | grep -q "${nk%-pve}"; then caution "Kernel $nk belum tercatat di ESP: jalankan proxmox-boot-tool refresh sebelum reboot"; fi
+    if [ -n "$nk" ] && ! grep -q "${nk%-pve}" <<<"$st"; then caution "Kernel $nk belum tercatat di ESP: jalankan proxmox-boot-tool refresh sebelum reboot"; fi
   elif [ -f /boot/grub/grub.cfg ] && [ -n "$nk" ]; then
     if grep -q "vmlinuz-$nk" /boot/grub/grub.cfg; then ok "Kernel $nk ada di menu GRUB"; else caution "Kernel $nk belum ada di /boot/grub/grub.cfg: jalankan update-grub sebelum reboot"; fi
   fi
@@ -948,7 +1007,8 @@ check_boot() {
   if [ -d /sys/firmware/efi ] && [ ! -s /etc/kernel/proxmox-boot-uuids ] && ! installed grub-efi-amd64; then
     caution "Boot UEFI dengan GRUB tanpa paket grub-efi-amd64 (wiki: bisa gagal boot 'disk lvmid not found')"
     apt-get -s install grub-efi-amd64 2>/dev/null | grep -E '^(Inst|Remv) ' | indent
-    if ask_yn "Pasang grub-efi-amd64 sekarang (rekomendasi wiki Proxmox)?"; then
+    if [ "${POST_READONLY:-0}" = 1 ]; then note "Pasang sendiri sebelum reboot: apt install grub-efi-amd64"
+    elif ask_yn "Pasang grub-efi-amd64 sekarang (rekomendasi wiki Proxmox)?"; then
       DEBIAN_FRONTEND=noninteractive apt-get -y install grub-efi-amd64 && ok "grub-efi-amd64 terpasang" || caution "Pemasangan grub-efi-amd64 gagal: tangani sebelum reboot"
     fi
   fi
@@ -957,6 +1017,11 @@ check_boot() {
 migrate_sysctl() {
   local active dest=/etc/sysctl.d/90-dari-sysctl-conf.conf
   [ -f "$BK/sysctl.conf" ] || return 0
+  if [ "${POST_READONLY:-0}" = 1 ]; then
+    [ -e /etc/sysctl.d/99-sysctl.conf ] || [ -e "$dest" ] || ! grep -Eq '^[[:space:]]*[^#;[:space:]]' "$BK/sysctl.conf" ||
+      caution "Pengaturan /etc/sysctl.conf lama belum dipindah ke /etc/sysctl.d/ (Debian 13 tidak membacanya): pindahkan sebelum reboot"
+    return 0
+  fi
   active=$(grep -E '^[[:space:]]*[^#;[:space:]]' "$BK/sysctl.conf")
   [ -n "$active" ] || return 0
   [ -e /etc/sysctl.d/99-sysctl.conf ] && return 0
@@ -971,7 +1036,7 @@ migrate_sysctl() {
 post_checks() { # $1 minor|major
   local left nv aud
   title "Pemeriksaan setelah pemasangan"
-  aud=$(dpkg --audit 2>&1)
+  aud=$(dpkg_audit_problems)
   if [ -z "$aud" ]; then ok "Tidak ada paket setengah terpasang"; else caution "dpkg --audit melaporkan masalah:"; printf '%s\n' "$aud" | head -n 10 | indent; fi
   left=$(apt-get -s dist-upgrade 2>/dev/null | grep -c '^Inst ')
   [ "$left" -gt 0 ] && caution "Masih ada $left paket belum ter-upgrade (apt-get -s dist-upgrade)"
@@ -1031,8 +1096,8 @@ stage_minor() {
       rewrite_repos "$OS_CODENAME" "$OS_CODENAME" fix || abort_restore "Gagal mengubah repo"
       scan_repos "$OS_CODENAME"
       local need_pve=1 ceph=""
-      awk -F'\t' '$4 == "pve" && $7 ~ /pve-no-subscription/' "$REPO_TABLE" | grep -q . && need_pve=0
-      if [ "$CEPH_HC" = 1 ] && [ -n "$CEPH_REPO_REL" ] && ! awk -F'\t' '$4 == "ceph"' "$REPO_TABLE" | grep -q .; then ceph="$CEPH_REPO_REL"; fi
+      [ -n "$(awk -F'\t' '$4 == "pve" && $7 ~ /pve-no-subscription/' "$REPO_TABLE")" ] && need_pve=0
+      if [ "$CEPH_HC" = 1 ] && [ -n "$CEPH_REPO_REL" ] && [ -z "$(awk -F'\t' '$4 == "ceph"' "$REPO_TABLE")" ]; then ceph="$CEPH_REPO_REL"; fi
       write_proxmox_repos "$OS_CODENAME" no-subscription "$ceph" "$need_pve" || abort_restore "Gagal menulis repo no-subscription"
     fi
     if [ "$APT_ERR_BULLSEYE" = 1 ]; then
@@ -1088,7 +1153,7 @@ stage_major() {
   write_proxmox_repos "$new" "$REPO_MODE" "$ceph" 1 || abort_restore "Gagal menulis repo Proxmox $new"
   scan_repos "$new"
   print_repos
-  if awk -F'\t' '$4 != "debian" && $4 != "pve" && $4 != "ceph"' "$REPO_TABLE" | grep -q .; then abort_restore "Repo baru tidak sesuai harapan (lihat daftar di atas)"; fi
+  if [ -n "$(awk -F'\t' '$4 != "debian" && $4 != "pve" && $4 != "ceph"' "$REPO_TABLE")" ]; then abort_restore "Repo baru tidak sesuai harapan (lihat daftar di atas)"; fi
   note "apt update dengan repo $new..."
   NEW_CODENAME="$new"
   if ! apt_update_new "$BK/apt-update-$new.log"; then show_apt_errors "$BK/apt-update-$new.log"; abort_restore "apt update dengan repo $new error"; fi
@@ -1125,6 +1190,8 @@ cmd_restore() {
     die "Pemasangan paket tahap sebelumnya sudah dimulai lalu gagal: repo lama akan mencampur rilis Debian, ditolak.
        Bereskan dengan repo yang sekarang: dpkg --configure -a && apt -f install && apt dist-upgrade"
   fi
+  [ -z "$(dpkg_audit_problems)" ] || die "dpkg --audit melaporkan paket setengah terpasang: mengembalikan repo lama sekarang bisa mencampur rilis Debian, ditolak.
+       Bereskan dulu: dpkg --configure -a && apt -f install"
   was=$(cat "$d/pve-manager-version" 2>/dev/null)
   now=$(pkg_ver pve-manager)
   osc=$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")

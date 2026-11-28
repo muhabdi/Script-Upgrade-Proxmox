@@ -56,6 +56,11 @@ Sampai langkah 6 dimulai, kegagalan apa pun atau Ctrl+C **mengembalikan repo sep
 yang berubah). Setelah pemasangan dimulai tidak ada rollback otomatis: ikuti petunjuk di layar
 (`dpkg --configure -a`, `apt -f install`, `apt dist-upgrade`) dan **jangan reboot** sebelum bersih.
 
+Awal pemasangan dicatat lebih dulu di `/root/pve-upgrade/state`. Bila pemasangan terputus (Ctrl+C, SSH putus di
+luar tmux, listrik padam), `--cek` berikutnya mengenalinya, menolak tahap apa pun dan `--pulihkan-repo`, dan
+memberi langkah pemulihan. Setelah Anda membereskannya, `--cek` menjalankan pemeriksaan setelah pemasangan yang
+sempat terlewat (hanya membaca, tanpa menawarkan perubahan), lalu meminta reboot.
+
 File konfigurasi saat upgrade: file yang pernah Anda ubah dipertahankan, versi baru disimpan sebagai
 `.dpkg-dist` untuk dibandingkan. Mau menjawab sendiri tiap pertanyaan dpkg: `--apt-interaktif`.
 
@@ -89,9 +94,9 @@ bash tests/jalankan-semua.sh
 
 | File | Yang diuji |
 |---|---|
-| `uji-unit.sh` | pembaca dan penulis repo (`.list` dan deb822), aturan blokir repo, simulasi apt, error `apt update`, state, versi |
-| `uji-cek.sh` | alur penuh mode cek dalam 13 skenario, dari 7.4-3 baru dipasang sampai 9 terbaru, termasuk `--pulihkan-repo` |
-| `uji-jalankan.sh` | `--jalankan` tahap major: repo kembali persis di setiap titik gagal, jalur sukses 7→8 dan 8→9 |
+| `uji-unit.sh` | pembaca dan penulis repo (`.list`, deb822, mirror Hetzner/apt-cacher-ng), aturan blokir repo, simulasi apt, error `apt update`, `dpkg --audit`, reboot tertunda, noout, MAC bond, state, versi |
+| `uji-cek.sh` | alur penuh mode cek dalam 16 skenario, dari 7.4-3 baru dipasang sampai 9 terbaru, termasuk pemasangan terputus, yang sudah dibereskan, dan `--pulihkan-repo` |
+| `uji-jalankan.sh` | `--jalankan` tahap major: repo kembali persis di setiap titik gagal, penanda pemasangan, pemasangan gagal, jalur sukses 7→8 dan 8→9 |
 
 `TAMPILKAN_CONTOH=1 bash tests/jalankan-semua.sh` ikut mencetak contoh keluaran skrip. Lulus di sini
 **bukan** pengganti mencoba di node uji/VM: perintah tiruan tidak menjalankan apt, dpkg, atau Proxmox
