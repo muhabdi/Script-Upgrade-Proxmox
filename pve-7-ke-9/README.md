@@ -77,3 +77,22 @@ File konfigurasi saat upgrade: file yang pernah Anda ubah dipertahankan, versi b
   `/etc/network/interfaces` yang hilang. Bila jaringan mati, perbaiki dari konsol lalu `ifreload -a`.
 - Setelah semua tahap selesai: hapus snapshot root bila sudah yakin, `ceph osd unset noout` (bila dipasang)
   setelah semua node selesai, dan opsional `apt modernize-sources`.
+
+## Uji
+
+Folder `tests/` berisi uji dengan perintah Proxmox/Debian tiruan (fungsi bash), jadi tidak perlu root
+maupun Proxmox. Perlu bash 4 atau lebih baru. Jalankan dari folder ini:
+
+```bash
+bash tests/jalankan-semua.sh
+```
+
+| File | Yang diuji |
+|---|---|
+| `uji-unit.sh` | pembaca dan penulis repo (`.list` dan deb822), aturan blokir repo, simulasi apt, error `apt update`, state, versi |
+| `uji-cek.sh` | alur penuh mode cek dalam 13 skenario, dari 7.4-3 baru dipasang sampai 9 terbaru, termasuk `--pulihkan-repo` |
+| `uji-jalankan.sh` | `--jalankan` tahap major: repo kembali persis di setiap titik gagal, jalur sukses 7→8 dan 8→9 |
+
+`TAMPILKAN_CONTOH=1 bash tests/jalankan-semua.sh` ikut mencetak contoh keluaran skrip. Lulus di sini
+**bukan** pengganti mencoba di node uji/VM: perintah tiruan tidak menjalankan apt, dpkg, atau Proxmox
+sungguhan.

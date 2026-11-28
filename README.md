@@ -41,7 +41,7 @@ Rincian setiap jalur (tahap, opsi, pemulihan) ada di README foldernya.
 
 1. Buat folder `pve-<dari>-ke-<ke>/`, misalnya `pve-6-ke-7/`, berisi `upgrade-proxmox.sh` dan `README.md`.
 2. Ikuti aturan bersama di atas dan rujuk wiki resmi Proxmox untuk jalur itu (`Upgrade_from_X_to_Y`).
-3. Uji dengan perintah tiruan, lalu di node uji/VM, sebelum dipakai di produksi.
+3. Uji dengan perintah tiruan di `tests/` folder itu (contoh: [`pve-7-ke-9/tests/`](pve-7-ke-9/tests/)), lalu di node uji/VM, sebelum dipakai di produksi.
 4. Tambahkan baris di tabel *Jalur yang tersedia*, lengkap dengan statusnya.
 
 ## Riwayat
