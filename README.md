@@ -9,6 +9,8 @@ Kumpulan skrip untuk menaikkan versi Proxmox VE secara bertahap dan hati-hati. S
 | 6.4 → 7.4 terbaru | [`pve-6-ke-7/`](pve-6-ke-7/) | 10 buster → 11 bullseye | Belum pernah dijalankan di host sungguhan; baru diuji dengan perintah tiruan. Repo buster sudah mati, jadi ada syarat tambahan (lihat README folder). Coba dulu di node uji atau VM. |
 | 7.4 → 8.4 → 9.x terbaru | [`pve-7-ke-9/`](pve-7-ke-9/) | 11 bullseye → 12 bookworm → 13 trixie | Belum pernah dijalankan di host sungguhan; baru diuji dengan perintah tiruan. Coba dulu di node uji atau VM. |
 
+Node yang lebih lama dari 6.4 (atau 6.4 tanpa `pve6to7`) tidak bisa lagi di-upgrade di tempat karena repo buster sudah mati. Untuk node itu, jalankan dulu [`instal-ulang/inventaris-proxmox.sh`](instal-ulang/): skrip ini hanya membaca, mencatat semua yang perlu dibuat ulang, dan memastikan setiap VM/CT punya backup yang selamat dari instal ulang. Setelah itu instal Proxmox VE terbaru dan restore.
+
 Dari 6.4: jalankan `pve-6-ke-7` sampai Proxmox VE 7, reboot, lalu lanjut dengan `pve-7-ke-9`. Keduanya memakai folder catatan yang sama (`/root/pve-upgrade`), jadi status tahap dan backup terbaca oleh skrip berikutnya.
 
 Jalur lain, misalnya 9 → 10 setelah rilis, ditambahkan sebagai folder baru dengan susunan yang sama (lihat *Menambah jalur versi* di bawah).
